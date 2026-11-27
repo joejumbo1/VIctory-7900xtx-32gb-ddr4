@@ -1,0 +1,1 @@
+# VIctory-7900xtx-32gb-ddr4
