@@ -72,6 +72,13 @@ fn sample_commit(now: u64) -> u64 {
     AVAILABLE_COMMIT.load(Ordering::Relaxed)
 }
 
+/// What is left to commit on the PC, in bytes (asked at most every 32 ms,
+/// whether this module is on or not); `None` if Windows did not say.
+pub(crate) fn commit_left() -> Option<u64> {
+    let left = sample_commit(crate::host::coarse_ms());
+    (left != u64::MAX).then_some(left)
+}
+
 fn has_upload_reserve(commit: u64, bake: bool) -> bool {
     // Keep a protective floor against Rust/game OOM aborts without starving
     // bindless world textures or one-shot ped decoration bakes when steady-state

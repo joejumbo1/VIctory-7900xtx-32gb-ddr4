@@ -2933,7 +2933,7 @@ mod landing_tests {
             unsafe { ((title + page * KERNEL_PAGE + 9) as *mut u8).write_volatile(8) }
         };
         let page = |from: usize, to: usize| (title + from * KERNEL_PAGE, title + to * KERNEL_PAGE);
-        copy.note_landing(KERNEL_PAGE, 4 * KERNEL_PAGE);
+        copy.note_landings(&[(KERNEL_PAGE, 4 * KERNEL_PAGE)]);
         // Page 2: the title's too.
         write(2);
         let (from, to) = page(0, 6);
@@ -2948,7 +2948,7 @@ mod landing_tests {
         copy.take_landed(from, to);
         assert_eq!(copy.take_dirty(), [part(1, 2)]);
         // In part: looked at again when the rest is.
-        copy.note_landing(3 * KERNEL_PAGE, 3 * KERNEL_PAGE + 1);
+        copy.note_landings(&[(3 * KERNEL_PAGE, 3 * KERNEL_PAGE + 1)]);
         let (from, to) = page(3, 4);
         copy.take_landed(from, from + 100);
         copy.take_landed(from, to);
@@ -3677,7 +3677,10 @@ impl Shadow {
                 return to;
             }
             let at = from + (to - from) / threads * i;
-            (at - (start + at) % PIECE).max(from)
+            // (saturating: near the copy's start the piece `at` lies in may
+            // begin before the copy does; the subtraction wrapped and the
+            // first slice was never compared. fxceless 81d54b06.)
+            at.saturating_sub((start + at) % PIECE).max(from)
         };
         let scan = &scan;
         std::thread::scope(|s| {
@@ -4454,6 +4457,9 @@ impl Shadow {
                         self.card_changed(at - start, next - start);
                     }
                     at = next;
+                }
+                if std::env::var_os("VICTORY_COMPARE_PIECES").is_some_and(|v| v == "1") && title.capacity() > (1 << 20) {
+                    *title = Vec::new();
                 }
             }
         });

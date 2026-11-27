@@ -951,6 +951,24 @@ const COPIED_GRACE: u64 = 4;
 /// In [`HostHeap::tabled`]: a draw read the slot in that frame.
 const TABLED_READ: u32 = 1 << 31;
 
+/// (Neptune) Whether a slot's table stamp ([`HostHeap::tabled`]: the frame a draw's table last
+/// showed it, plus one, in 31 bits; 0 never) is later than frame `cutoff`, seen from frame
+/// `frame`. A stamp without [`TABLED_READ`] counts too (a table showed the slot; whether the
+/// shader read it then is not known): the answer errs toward "used".
+pub(crate) fn seen_since(stamp: u32, cutoff: u64, frame: u64) -> bool {
+    let stamp = stamp & !TABLED_READ;
+    if stamp == 0 {
+        return false;
+    }
+    let mask = !TABLED_READ;
+    let now = (frame as u32).wrapping_add(1) & mask;
+    let cut = (cutoff as u32).wrapping_add(1) & mask;
+    // Ages back from now, in the stamps' 31 bits.
+    let age = now.wrapping_sub(stamp) & mask;
+    let limit = now.wrapping_sub(cut) & mask;
+    age < limit
+}
+
 /// Since the start: writes of texture views into slots that count as a
 /// table's (due later), and slots that left the queue because a draw read
 /// them through a table.
@@ -1014,6 +1032,11 @@ pub(crate) struct TextureQueue {
     /// video on a TV or phone screen), looked at every frame
     /// (`crate::draw`, `VICTORY_LIVE_TEXTURES`).
     live: std::collections::HashSet<u32>,
+    /// (Neptune) Slots whose texture the slot eviction let go while no shader read them
+    /// (`crate::feedback`), keyed to the view key they showed: never due by themselves, made
+    /// again only when a shader is seen reading one ([`TextureQueue::unpark`]) or the title
+    /// writes another view into it.
+    parked: std::collections::BTreeMap<u32, u64>,
 }
 
 /// A bit for each slot of a heap's [`TextureQueue`], changed under its lock
@@ -1073,6 +1096,10 @@ impl TextureQueue {
     /// the host slot from a view the queue may hold already, which then
     /// stays as it is.
     fn written(&mut self, index: u32, frame: u64, due: u64, seen: bool) {
+        // (Neptune) The title wrote a view into a parked slot: its own, wanted now.
+        if !seen {
+            self.parked.remove(&index);
+        }
         if seen && self.slots.contains_key(&index) {
             return;
         }
@@ -1100,6 +1127,23 @@ impl TextureQueue {
         self.take_out(index);
     }
 
+    /// (Neptune) Slot `index` lost its texture to the slot eviction while it showed the view of
+    /// key `key`: parked with it.
+    fn park(&mut self, index: u32, key: u64) {
+        self.parked.insert(index, key);
+        self.take_out(index);
+    }
+
+    /// (Neptune) A shader read parked slot `index` (seen in `frame`): no longer parked, and due
+    /// now as one written now, so the queue makes its texture again. Whether it was parked.
+    fn unpark(&mut self, index: u32, frame: u64) -> bool {
+        if self.parked.remove(&index).is_none() {
+            return false;
+        }
+        self.changed(index, frame, frame);
+        true
+    }
+
     /// Up to `max` slots due at `frame`, each with its write number, in
     /// the order to serve them:
     /// - first the ones looked at before (their memory was not mapped, or
@@ -1112,13 +1156,13 @@ impl TextureQueue {
     ///   first 3D frames).
     #[cfg(test)]
     fn due(&self, frame: u64, max: usize) -> Vec<(u32, u64)> {
-        Self::in_order(self.all_due(frame), max)
+        Self::in_order(self.all_due(frame), max, None)
     }
 
     /// The slots due at `frame`, for [`TextureQueue::in_order`].
     fn all_due(&self, frame: u64) -> Due {
         let mut due = Due::default();
-        for (&index, w) in self.slots.iter().filter(|(_, w)| w.due <= frame) {
+        for (&index, w) in self.slots.iter().filter(|(i, w)| w.due <= frame && !self.parked.contains_key(i)) {
             due[usize::from(w.looks == 0 && w.mapped == 0)].push((w.written, index, w.write));
         }
         due
@@ -1126,23 +1170,57 @@ impl TextureQueue {
 
     /// What [`TextureQueue::due`] says of `due` (with nothing held: some
     /// ten thousand slots are sorted).
-    fn in_order([mut again, mut fresh]: Due, max: usize) -> Vec<(u32, u64)> {
+    fn in_order([mut again, mut fresh]: Due, max: usize, turn: Option<u64>) -> Vec<(u32, u64)> {
         // By the number of the write, counted over the run.
         let newest_first = |a: &(u64, u32, u64), b: &(u64, u32, u64)| b.2.cmp(&a.2);
         again.sort_unstable_by(newest_first);
         fresh.sort_unstable_by(newest_first);
-        let mut order: Vec<(u32, u64)> = again.iter().map(|&(_, index, write)| (index, write)).collect();
-        let (mut new, mut old) = (0, fresh.len());
-        while new < old && order.len() < max {
-            order.push((fresh[new].1, fresh[new].2));
-            new += 1;
-            if new < old && order.len() < max {
-                old -= 1;
-                order.push((fresh[old].1, fresh[old].2));
+        let Some(turn) = turn else {
+            let mut order: Vec<(u32, u64)> = again.iter().map(|&(_, index, write)| (index, write)).collect();
+            let (mut new, mut old) = (0, fresh.len());
+            while new < old && order.len() < max {
+                order.push((fresh[new].1, fresh[new].2));
+                new += 1;
+                if new < old && order.len() < max {
+                    old -= 1;
+                    order.push((fresh[old].1, fresh[old].2));
+                }
             }
+            order.truncate(max);
+            return order;
+        };
+        let count = max.min(again.len() + fresh.len());
+        let mut order = Vec::with_capacity(count);
+        let mut again = again.into_iter();
+        let (mut new, mut old) = (0, fresh.len());
+        let mut retry = turn & 1 == 0;
+        let mut newest = again.len() == 0 || turn & 2 == 0;
+        while order.len() < count {
+            if again.len() != 0 && (retry || new == old) {
+                let (_, index, write) = again.next().expect("counted");
+                order.push((index, write));
+            } else {
+                let at = if newest {
+                    new += 1;
+                    new - 1
+                } else {
+                    old -= 1;
+                    old
+                };
+                order.push((fresh[at].1, fresh[at].2));
+                newest = !newest;
+            }
+            retry = !retry;
         }
-        order.truncate(max);
         order
+    }
+
+    /// The frame that says whose turn it is in [`TextureQueue::in_order`];
+    /// `VICTORY_TEXTURE_DUE_TURNS=0`: none, every slot looked at before
+    /// goes first, as it was.
+    fn turn(frame: u64) -> Option<u64> {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_DUE_TURNS").is_none_or(|v| v != "0")).then_some(frame)
     }
 
     /// The entry of `index` if it is still the write the pass was handed.
@@ -1628,6 +1706,9 @@ pub(crate) fn probe_view_limit() {
             raw_twins = twins,
             "host view heaps hold {views} views; view indices are clamped to the null slot at the end from the first shader on"
         );
+        // (Neptune) Bindless usage feedback (`crate::feedback`): told the translator with the
+        // limit, before the first shader, as every translation keeps it.
+        victory_shader::emit::set_bindless_feedback(crate::feedback::on());
         victory_shader::emit::set_view_heap_limit(views - 1);
     });
 }
@@ -1822,6 +1903,24 @@ impl HostHeap {
             tracing::warn!(error = %e, "host descriptor heap not made null");
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap made null");
+        // (Neptune) Bindless usage feedback: the slot below the null slot holds the feedback
+        // buffer (`crate::feedback`), out of the dynamic slots if it is one of them, written
+        // after the heap was made null.
+        if !sampler
+            && let Some(slot) = victory_shader::emit::feedback_slot()
+            && slot < size
+        {
+            if let Some(d) = slot.checked_sub(h.count).filter(|&d| d < h.dynamic) {
+                let mut next = h.next.lock().unwrap_or_else(|e| e.into_inner());
+                if !next.1[d as usize] {
+                    next.1[d as usize] = true;
+                    h.free.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            if !crate::feedback::install(h.cpu(slot), slot) {
+                tracing::warn!(slot, "VICTORY_BINDLESS_FEEDBACK=1: no feedback buffer in this view heap");
+            }
+        }
         Some(h)
     }
 
@@ -1981,7 +2080,7 @@ impl HostHeap {
             let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
             (if max == 0 { Due::default() } else { textures.all_due(frame) }, textures.census(frame))
         };
-        (TextureQueue::in_order(due, max), census)
+        (TextureQueue::in_order(due, max, TextureQueue::turn(frame)), census)
     }
 
     /// A number that changes when a slot is written or made due anew, and
@@ -2321,6 +2420,90 @@ impl HostHeap {
     /// books, posters and sleeves for 0.3 to 2 s). Only when it is still
     /// away `AWAY_MS` after it was first found away
     /// (`VICTORY_TEXTURE_AWAY_MS`; 0: at once, as before).
+    /// (Neptune) Parks title slot `index` ([`TextureQueue::park`]): its texture was let go
+    /// while no shader read it.
+    pub(crate) fn park(&self, index: u32, key: u64) {
+        self.textures.lock().unwrap_or_else(|e| e.into_inner()).park(index, key);
+    }
+
+    /// (Neptune) Parks title slot `index` with the view the title's record at `handle` holds (the
+    /// key [`HostHeap::mirror`] makes of it), and takes it out of the queue's due slots: the queue
+    /// came to a slot of a texture the eviction let go unread. Whether it was a view.
+    pub(crate) fn park_at(&self, index: u32, handle: u64) -> bool {
+        // SAFETY: the handle is a descriptor slot in title memory.
+        let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        if tag != VIEW_TAG || generation == 0 {
+            return false;
+        }
+        self.park(index, u64::from(generation) << 32 | u64::from(i));
+        true
+    }
+
+    /// (Neptune) The key of the view host slot `index` shows now (0: none).
+    pub(crate) fn made_key(&self, index: u32) -> u64 {
+        self.made.get(index).unwrap_or(0)
+    }
+
+    /// (Neptune) Of `seen` (slots a shader read, `crate::feedback`), the parked ones are due
+    /// again ([`TextureQueue::unpark`]). Returns how many.
+    pub(crate) fn unpark_seen(&self, seen: &[u32], frame: u64) -> u64 {
+        let mut queue = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.parked.is_empty() {
+            return 0;
+        }
+        seen.iter().filter(|&&i| queue.unpark(i, frame)).count() as u64
+    }
+
+    /// (Neptune) Slots parked now.
+    pub(crate) fn parked(&self) -> u64 {
+        self.textures.lock().unwrap_or_else(|e| e.into_inner()).parked.len() as u64
+    }
+
+    /// (Neptune) Immediately nulls title slot `index` for slot eviction (unlike
+    /// [`HostHeap::texture_slot_gone`], does not wait `AWAY_MS` for unmapped streaming pages).
+    pub(crate) fn evict_texture_slot(&self, index: u32) -> bool {
+        let _made = self.made.lock(index);
+        if self.made.get(index).is_none_or(|key| key == 0) {
+            return false;
+        }
+        self.away.lock().unwrap_or_else(|e| e.into_inner()).remove(&index);
+        self.unmake(index);
+        true
+    }
+
+    /// (Neptune) Every slot showing a host resource in `raws` (raw pointer), with whether it is
+    /// safe to evict, whether a draw's table showed it after `cutoff` ([`seen_since`]), and
+    /// whether it qualifies via bindless feedback (`fb_cutoff`: unread since then).
+    pub(crate) fn slots_showing(
+        &self,
+        raws: &std::collections::HashSet<usize>,
+        frame: u64,
+        cutoff: u64,
+        fb_cutoff: Option<u64>,
+    ) -> Vec<(u32, usize, bool, bool, bool)> {
+        self.kept
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slot)| {
+                let raw = {
+                    let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                    windows::core::Interface::as_raw(guard.as_ref()?) as usize
+                };
+                raws.contains(&raw).then(|| {
+                    let i = i as u32;
+                    let title = i < self.count && !self.sampler;
+                    let tabled = self.tabled_lately(i, frame);
+                    let lately = seen_since(self.tabled_stamp(i), cutoff, frame);
+                    let bindless = title
+                        && !tabled
+                        && !lately
+                        && fb_cutoff.is_some_and(|c| !crate::feedback::seen_since(i, c));
+                    (i, raw, (title && tabled) || bindless, lately, bindless)
+                })
+            })
+            .collect()
+    }
+
     pub(crate) fn texture_slot_gone(&self, index: u32) -> bool {
         const AWAY_MS: u64 = 3000;
         static WAIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -3357,6 +3540,19 @@ impl HostHeap {
             }
             return None;
         };
+        // (Neptune) A slot parked with this very view (`crate::feedback`): the title writing it
+        // again (its records are copied about every frame) leaves it parked and null; a draw
+        // reading it through a table wants it now, and unparks it. A slot parked with another
+        // view is the title's new one: made as any other (the queue unparks it).
+        if shown != key && !self.sampler {
+            let mut queue = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            if queue.parked.get(&index) == Some(&key) {
+                if !for_draw {
+                    return Some(view);
+                }
+                queue.parked.remove(&index);
+            }
+        }
         if shown != key {
             // Views of other textures in the memory this one describes
             // are stale: their host slots read nothing from here on, and
@@ -3742,12 +3938,46 @@ pub(crate) fn buffer_extent(view: &View) -> Option<(u64, u64)> {
             let (data, len) = crate::resource::buffer_bytes(*r as crate::object::This)?;
             Some((data as u64, len))
         }
-        View::Placed(_, resource, desc) if resource[0] == 1 => Some((
-            u64::from(desc[10]) | u64::from(desc[11]) << 32,
-            u64::from(resource[4]) | u64::from(resource[5]) << 32,
-        )),
+        View::Placed(_, resource, desc) if resource[0] == 1 => {
+            let width = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+            Some((
+                u64::from(desc[10]) | u64::from(desc[11]) << 32,
+                if width == 0 { placed_width(view) } else { width },
+            ))
+        }
         _ => None,
     }
+}
+
+/// The bytes of a buffer the title placed whose resource description has no
+/// width (0), by its view: up to the end of the elements the view shows; 0
+/// where the view shows none either (`VICTORY_PLACED_BY_VIEW=0`: null as before).
+fn placed_width(view: &View) -> u64 {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static SEEN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+    let View::Placed(unordered, resource, desc) = view else {
+        return 0;
+    };
+    let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    let width = buffer_range(view)
+        .filter(|&(start, bytes)| bytes != 0 && start >= base)
+        .map_or(0, |(start, bytes)| start - base + bytes);
+    use std::sync::atomic::Ordering::Relaxed;
+    let seen = SEEN[usize::from(width != 0)].fetch_add(1, Relaxed) + 1;
+    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_BY_VIEW").is_none_or(|v| v != "0"));
+    if seen.is_power_of_two() {
+        tracing::info!(
+            unordered,
+            address = format_args!("{base:#x}"),
+            width,
+            on,
+            without_elements = SEEN[0].load(Relaxed),
+            with_elements = SEEN[1].load(Relaxed),
+            "placed buffer views whose description has no width (VICTORY_PLACED_BY_VIEW; with elements: made by the view's range): resource {resource:?}, view {:?}",
+            &desc[..10]
+        );
+    }
+    if on { width } else { 0 }
 }
 
 /// Whether a buffer view is brought up to date in the host copy its slot
@@ -6244,6 +6474,27 @@ mod tests {
         let last = first + heap.dynamic - 1;
         heap.release(last, 1);
         assert_eq!(heap.dynamic(2), None);
+    }
+
+    /// (Neptune) A parked slot is never served, whatever puts it in the queue (the sweep, a
+    /// change of its memory); a shader seen reading it makes it due at once; the title writing
+    /// another view into it unparks it too; a slot not parked is not touched by an unpark.
+    #[test]
+    fn a_parked_slot_waits_until_a_shader_reads_it() {
+        let mut q = TextureQueue::default();
+        q.park(9, 0x1_0000_0007);
+        q.written(9, 10, 10, true); // the sweep puts it back in the queue
+        q.changed(9, 11, 11); // its memory changed
+        assert!(q.due(1_000, 99).is_empty(), "parked: not served");
+        assert!(!q.unpark(5, 12), "not parked");
+        assert!(q.unpark(9, 20), "a shader read it");
+        let due = q.due(20, 99);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].0, 9);
+        assert!(!q.unpark(9, 21), "once");
+        q.park(4, 0x1_0000_0004);
+        q.written(4, 30, 30, false); // the title wrote a view into it
+        assert!(q.due(30, 99).iter().any(|&(i, _)| i == 4), "unparked by the write");
     }
 }
 

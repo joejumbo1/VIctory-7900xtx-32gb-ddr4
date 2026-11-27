@@ -39,18 +39,42 @@ const STAGING_KEPT: usize = 8;
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
 /// Sets how many empty blocks stay, by the card's memory (budget and use):
-/// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
+/// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`],
+/// and no more than the commit left allows ([`spares_by_commit`]).
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
+    let by_commit = commit_reserve().map_or(usize::MAX, |reserve| {
+        let held = match TEXTURES.try_lock() {
+            Ok(pool) => {
+                let empty = pool.empty();
+                SPARE_RULES[2].store(empty, Ordering::Relaxed);
+                empty
+            }
+            Err(_) => SPARE_RULES[2].load(Ordering::Relaxed),
+        };
+        crate::residency::commit_left().map_or(usize::MAX, |left| spares_by_commit(left, held as u64 * BLOCK, reserve))
+    });
+    SPARE_RULES[1].store(by_commit, Ordering::Relaxed);
     if !crate::residency::on() {
-        SPARES.store(spares(memory, crate::host::keep_freed()), Ordering::Relaxed);
+        let by_card = spares(memory, crate::host::keep_freed());
+        SPARE_RULES[0].store(by_card, Ordering::Relaxed);
+        let limit = by_card.min(by_commit);
+        let was = SPARES.swap(limit, Ordering::Relaxed);
+        if limit < was
+            && by_commit < by_card
+            && let Ok(mut pool) = TEXTURES.try_lock()
+        {
+            pool.reclaim(now(), limit, true);
+        }
         return;
     }
     // (`VICTORY_RESIDENCY=1`, codec-d/cool_fox c64fc9b4/e94d277a: fewer
     // spares while the system is short of memory, and idle blocks let go now,
     // not at the pool's next allocation.)
     let pressure = crate::residency::pressured();
-    let limit = spares(memory, crate::host::keep_freed() && !pressure);
+    let by_card = spares(memory, crate::host::keep_freed() && !pressure);
+    SPARE_RULES[0].store(by_card, Ordering::Relaxed);
+    let limit = by_card.min(by_commit);
     SPARES.store(limit, Ordering::Relaxed);
     let tick = now();
     if let Ok(mut pool) = TEXTURES.try_lock() {
@@ -70,6 +94,26 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         crate::list::trim(0);
     }
 }
+
+/// The commit the texture pool's empty blocks must leave to everything else
+/// (`VICTORY_SPARE_COMMIT_MB`, MiB, 2048 by default; 0: none, the card's rule
+/// alone, as before).
+fn commit_reserve() -> Option<u64> {
+    static RESERVE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *RESERVE.get_or_init(|| {
+        let mb = std::env::var("VICTORY_SPARE_COMMIT_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(2048);
+        (mb > 0).then_some(mb << 20)
+    })
+}
+
+fn spares_by_commit(left: u64, held: u64, reserve: u64) -> usize {
+    (left.saturating_add(held).saturating_sub(reserve) / BLOCK)
+        .max(SPARE as u64)
+        .try_into()
+        .unwrap_or(usize::MAX)
+}
+
+static SPARE_RULES: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     match memory {
@@ -350,6 +394,11 @@ impl<B: Clone> Pool<B> {
 
     fn blocks(&self) -> usize {
         self.blocks.iter().flatten().count()
+    }
+
+    /// Blocks with nothing in them.
+    fn empty(&self) -> usize {
+        self.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count()
     }
 }
 

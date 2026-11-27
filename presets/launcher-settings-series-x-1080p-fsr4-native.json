@@ -1,6 +1,6 @@
 {
     "Exe": "<GTAVI_ROOT>\\builds\\victory.exe",
-    "Preset": "Series X 1080p FSR4 Native (32GB DDR4 + RX 7900 XTX)",
+    "Preset": "Series X 1080p FSR4 Native (32GB DDR4 + RX 7900 XTX + GPU Detile)",
     "Console": "series-x",
     "RayTracing": false,
     "SkipMovies": true,
@@ -56,6 +56,25 @@
         { "Name": "VICTORY_OUTPUT", "Value": "1920x1080" },
         { "Name": "VICTORY_FSR_4K", "Value": "native" },
         { "Name": "VICTORY_TWIN_EXACT", "Value": "1" },
-        { "Name": "VICTORY_WAIT_RESIDENT", "Value": "0" }
+        { "Name": "VICTORY_PORT_CONSTANTS_ORDER", "Value": "0" },
+        { "Name": "VICTORY_TEXTURE_PARTIAL_SOON", "Value": "0" },
+        { "Name": "VICTORY_TEXTURE_DUE_TURNS", "Value": "0" },
+        { "Name": "VICTORY_SPARE_COMMIT_MB", "Value": "2048" },
+        { "Name": "VICTORY_WINDOW_KB", "Value": "1024" },
+        { "Name": "VICTORY_WINDOW_TAILS", "Value": "1" },
+        { "Name": "VICTORY_ALLOCATOR_TRIM", "Value": "1" },
+        { "Name": "VICTORY_BUDGET_PACK", "Value": "1" },
+        { "Name": "VICTORY_COMPARE_PIECES", "Value": "1" },
+        { "Name": "VICTORY_SLOT_EVICT", "Value": "1" },
+        { "Name": "VICTORY_SLOT_EVICT_PERCENT", "Value": "45" },
+        { "Name": "VICTORY_SLOT_EVICT_LOW_PERCENT", "Value": "38" },
+        { "Name": "VICTORY_SLOT_EVICT_MB", "Value": "256" },
+        { "Name": "VICTORY_BINDLESS_FEEDBACK", "Value": "1" },
+        { "Name": "VICTORY_GPU_DETILE", "Value": "1" },
+        { "Name": "VICTORY_GPU_DETILE_VERIFY", "Value": "0" },
+        { "Name": "VICTORY_GPU_DETILE_RAW_MB", "Value": "512" },
+        { "Name": "VICTORY_GPU_DETILE_OUT_MB", "Value": "512" },
+        { "Name": "VICTORY_GPU_DETILE_TRIM", "Value": "1" },
+        { "Name": "VICTORY_GPU_DETILE_SMALL_MB", "Value": "64" }
     ]
 }
